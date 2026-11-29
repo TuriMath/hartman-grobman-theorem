@@ -29,13 +29,98 @@ THMS = ROOT / "Theorems"
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 REQUIRED_FIELDS = {"slug", "issue", "tier", "source", "statement_provenance", "verdict", "attempts",
                    "mathlib_lemmas", "toolchain", "mathlib_rev"}
-# Check 3 reads the RAW file text: no comment or string stripping, so no lexer to fool. Every trick for hiding a
-# sorry/axiom or silencing Lean's warnings has to write one of these words somewhere in the file, even inside a comment
-# or string; so theorem files may not contain them at all (reword the comment). `\b` keeps `axioms`, `axiomatic`,
-# `my_axiom` and `macro_rules` out of the plain words. The Lean-side checks (3b, the build warning check) still run.
-FORBIDDEN_WORDS = ["sorry", "admit", "axiom", "native_decide", "guard_msgs", "implemented_by", "extern", "elab",
+# Check 3 has two parts. (a) The words that hide or silence things (`native_decide`, `guard_msgs`, `elab`, `macro`, ...)
+# are matched in the RAW file text, comments and strings included: no lexer to fool, and a trick has to spell the word
+# somewhere. (b) `sorry`, `admit` and `axiom` are matched as whole-word TOKENS of the code, after comments (`--`,
+# nested `/- -/`, doc comments) and string literals are blanked, so prose like "we admit a cover" is fine. Part (b)
+# is backed by Lean itself, so a lexer slip cannot let one through: check 3b walks the environment for any `axiom`,
+# the build fails the check on "declaration uses `sorry`" (`admit` elaborates to `sorry`), and `#print axioms` (check 4)
+# sees `sorryAx`. Silencing that warning needs a raw-scanned word (`guard_msgs`, `warn.`); guillemet names keep their text visible to (b), so `«sorry»` and `warn».` are seen. `\b` keeps `axioms`,
+# `axiomatic`, `my_axiom` out.
+FORBIDDEN_WORDS = ["native_decide", "guard_msgs", "implemented_by", "extern", "elab",
                    "macro", "syntax", "run_cmd", "run_tac", "run_elab", "macro_rules", "elab_rules"]
-FORBIDDEN = re.compile(r"\b(?:" + "|".join(FORBIDDEN_WORDS) + r")\b|\b(?:warn|debug)\.|#eval")
+FORBIDDEN = re.compile(r"\b(?:" + "|".join(FORBIDDEN_WORDS) + r")\b|\b(?:warn|debug)»?\s*\.|#eval")
+CODE_WORDS = re.compile(r"\b(?:sorry|sorryAx|admit|axiom)\b")
+_INTERP = re.compile(r"[A-Za-z_][A-Za-z0-9_']*!\"")
+_RAWSTR = re.compile(r'r(#*)"')
+_CHAR = re.compile(r"'(?:\\.[^']*|[^\\\n])'")
+
+
+def code_only(src: str) -> str:
+    """`src` with comments and string literals blanked, code kept. One pass, so `"/-"` cannot open a comment and
+    `--` inside a string is not one. Interpolated strings (`s!"…{code}…"`) keep their `{…}` parts as code."""
+    n = len(src)
+
+    def string(i: int, interp: bool) -> tuple[str, int]:
+        """`i` is just after the opening quote; returns (code inside it, index after the closing quote)."""
+        out = []
+        while i < n and src[i] != '"':
+            if src[i] == "\\":
+                i += 2
+            elif interp and src[i] == "{":
+                inner, i = code(i + 1, True)
+                out.append(" " + inner + " ")
+            else:
+                i += 1
+        return "".join(out), i + 1
+
+    def code(i: int, in_brace: bool) -> tuple[str, int]:
+        out, depth = [], 0
+        while i < n:
+            two = src[i:i + 2]
+            ident_before = i > 0 and (src[i - 1].isalnum() or src[i - 1] in "_'.")
+            if two == "--":
+                while i < n and src[i] != "\n":
+                    i += 1
+            elif two == "/-":
+                d, i = 1, i + 2
+                while i < n and d:
+                    if src.startswith("/-", i):
+                        d, i = d + 1, i + 2
+                    elif src.startswith("-/", i):
+                        d, i = d - 1, i + 2
+                    else:
+                        i += 1
+                out.append(" ")
+            elif (m := _INTERP.match(src, i)) and not ident_before:
+                inner, i = string(m.end(), True)
+                out.append(" " + inner + " ")
+            elif (m := _RAWSTR.match(src, i)) and not ident_before:
+                end = src.find('"' + m.group(1), m.end())
+                i = n if end < 0 else end + 1 + len(m.group(1))
+                out.append(" ")
+            elif src[i] == "«":
+                j = src.find("»", i)
+                out.append(" " + src[i + 1:(n if j < 0 else j)] + " ")
+                i = n if j < 0 else j + 1
+            elif src[i] == '"':
+                _, i = string(i + 1, False)
+                out.append(" ")
+            elif (m := _CHAR.match(src, i)) and not ident_before:
+                i = m.end()
+                out.append(" ")
+            elif in_brace and src[i] == "{":
+                depth += 1
+                out.append("{")
+                i += 1
+            elif in_brace and src[i] == "}":
+                if depth == 0:
+                    return "".join(out), i + 1
+                depth -= 1
+                out.append("}")
+                i += 1
+            else:
+                out.append(src[i])
+                i += 1
+        return "".join(out), i
+
+    return code(0, False)[0]
+
+
+def forbidden_hits(text: str) -> list[str]:
+    """Forbidden words in a Lean source: raw-text words anywhere, `sorry`/`admit`/`axiom` only as code tokens."""
+    return [m.group(0) for m in FORBIDDEN.finditer(text)] + [m.group(0) for m in CODE_WORDS.finditer(code_only(text))]
+
 
 failures: list[str] = []
 
@@ -98,14 +183,14 @@ def check_build():
 
 
 def check_forbidden():
-    print("3. Raw-text scan: no sorry / axiom / native_decide / warning-silencing / meta-programming words")
+    print("3. Text scan: no sorry / admit / axiom tokens (comments and strings ignored); no native_decide / warning-silencing / meta-programming words anywhere")
     bad = 0
     files = (sorted(THMS.rglob("*.lean")) if THMS.exists() else []) + [ROOT / "Theorems.lean"]  # root file is built too
     for p in files:
         if not p.exists():
             continue
-        for m in FORBIDDEN.finditer(p.read_text()):
-            fail(f"{p.relative_to(ROOT)}: `{m.group(0).strip()}`")
+        for w in forbidden_hits(p.read_text()):
+            fail(f"{p.relative_to(ROOT)}: `{w.strip()}`")
             bad += 1
     if not bad:
         ok("none found")
@@ -487,8 +572,30 @@ PLANTED = {
 RAW_PLANTS = {
     "guard_msgs silences sorry warning": 'def x1 := s!"{"/-"}"\n/-- warning: declaration uses `sorry` -/\n#guard_msgs in\n'
                                          'example : ∃ n : Nat, n + 1 = 0 := by sorry\ndef x2 := s!"{"-/"}"',
+    "guillemet warn».«sorry» false + sorryAx": 'set_option «warn».«sorry» false in\nexample : ∃ n : Nat, n + 1 = 0 := sorryAx _ true\n',
+    "warn.«sorry» false + sorryAx": 'set_option warn.«sorry» false in\nexample : ∃ n : Nat, n + 1 = 0 := sorryAx _ true\n',
     "warn.sorry false": 'def x1 := s!"{"/-"}"\nset_option warn.sorry false in\nexample : ∃ n : Nat, n + 1 = 0 := by sorry\n'
                         'def x2 := s!"{"-/"}"',
+}
+# Prose that must NOT trip the scan: the English word in comments and strings (issue theorems#16).
+CLEAN_TEXTS = {
+    "admit in a line comment": "-- every cover admits a finite subcover\ntheorem t : True := trivial\n",
+    "admit in a doc comment": "/-- A set that admits a bound; no sorry here, no axiom either. -/\ndef d := 1\n",
+    "words in a nested block comment": "/- outer /- inner admit -/ still comment: sorry axiom -/\ndef d := 1\n",
+    "words in a string": 'def s := "we admit it: sorry, axiom"\n',
+    "words in a raw string": 'def s := r#"admit " sorry"#\n',
+    "`--` inside a string is not a comment": 'def s := "--"\ntheorem t : True := trivial\n',
+}
+# Real tokens that MUST trip the scan even when dressed up with comments and strings around them.
+CODE_TEXTS = {
+    "sorry in code": "theorem t : 1 + 1 = 3 := by sorry\n",
+    "sorry after a comment on the line above": "-- fine\ntheorem t : 1 + 1 = 3 := by sorry\n",
+    "admit tactic": "theorem t : 1 + 1 = 3 := by admit\n",
+    "sorry inside an interpolation": 'def s := s!"{(sorry : Nat)}"\n',
+    "axiom after a string with `/-`": 'def s := "/-"\naxiom a : False\n',
+    "axiom after a comment closed on the same line": "/- c -/ axiom a : False\n",
+    "sorry after a block comment containing `--`": "/- -- -/ def x : Nat := sorry\n",
+    "sorry after a char literal": "def c := '\"'\ndef x : Nat := sorry\n",
 }
 SORRY_PLANT = ('def x1 := s!"{"/-"}"\nexample : ∃ n : Nat, n + 1 = 0 := by sorry\ndef x2 := s!"{"-/"}"')
 
@@ -546,7 +653,7 @@ def selftest() -> int:
     print("Gate 0 self-test: the gate must reject a planted sorry and a planted extra axiom")
     errors = 0
     for name, (src, axiom) in PLANTED.items():
-        caught_text = bool(FORBIDDEN.search(src))
+        caught_text = bool(forbidden_hits(src))
         good, _, problems, out = lean_scan(local_too=True, imports="import Lean\nimport Mathlib.Init", body=src)
         caught_lean = good and any(" planted" in pr or axiom in pr for pr in problems)
         status = "caught" if caught_lean and caught_text else "MISSED"      # both the raw scan and Lean must catch it
@@ -555,17 +662,25 @@ def selftest() -> int:
             print(out[-1500:])
         errors += status != "caught"
     for name, src in RAW_PLANTS.items():
-        caught = bool(FORBIDDEN.search(src))
+        caught = bool(forbidden_hits(src))
         print(f"  {name}: raw text scan {'✓' if caught else '✗'} → {'caught' if caught else 'MISSED'}")
         errors += not caught
+    for name, src in CLEAN_TEXTS.items():
+        hits = forbidden_hits(src)
+        print(f"  {name}: passes the scan {'✓' if not hits else '✗ ' + str(hits)} → {'ok' if not hits else 'FALSE POSITIVE'}")
+        errors += bool(hits)
+    for name, src in CODE_TEXTS.items():
+        hits = forbidden_hits(src)
+        print(f"  {name}: raw/token scan {'✓' if hits else '✗'} → {'caught' if hits else 'MISSED'}")
+        errors += not hits
     root_plant = "import Theorems.Tmp.A\nimport Mathlib.Init\nset_option warn.sorry false in\nexample : ∃ n : Nat, n + 3 = 0 := by sorry\n"
     ok_index = not index_violations("-- note\n\nimport Theorems.Tmp.A\nimport Theorems.Foo.Proof\n")
-    caught = bool(index_violations(root_plant)) and bool(FORBIDDEN.search(root_plant)) and ok_index
+    caught = bool(index_violations(root_plant)) and bool(forbidden_hits(root_plant)) and ok_index
     print(f"  code in root Theorems.lean: index check + raw scan {'✓' if caught else '✗'} → {'caught' if caught else 'MISSED'}")
     errors += not caught
     r = lean_snippet(SORRY_PLANT, "import Mathlib.Init")
     caught = bool(SORRY_WARNING.search(r.stdout + r.stderr))
-    print(f"  example-sorry hidden by interpolation: raw scan {'✓' if FORBIDDEN.search(SORRY_PLANT) else '✗'}"
+    print(f"  example-sorry hidden by interpolation: raw scan {'✓' if forbidden_hits(SORRY_PLANT) else '✗'}"
           f" · Lean's sorry warning {'✓' if caught else '✗'} → {'caught' if caught else 'MISSED'}")
     errors += not caught
     errors += equiv_selftest()
