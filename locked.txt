@@ -1,1 +1,4 @@
 # sha256  path. Statements locked after their A<->B PR merged. Lines are only ever added (scripts/gate.py, check 6).
+a4f23fbd5870ad08833e63a9a2fe779a9bb7bbba6e7a78e52a3e1741da56c170  Theorems/HartmanGrobman/A.lean
+07d2cfa50cb669cf19bb48718f07063cb0024ccc1777b0650a3203ee5b2bbf3b  Theorems/HartmanGrobman/B.lean
+9085a44fe7ed37c1d8a9a1d85f61bd124fb719849212516b492c6e609d2215d6  Theorems/HartmanGrobman/Equiv.lean
