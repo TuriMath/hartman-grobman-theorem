@@ -2,3 +2,4 @@
 import Theorems.HartmanGrobman.A
 import Theorems.HartmanGrobman.B
 import Theorems.HartmanGrobman.Equiv
+import Theorems.HartmanGrobman.Lemmas.Discrete
