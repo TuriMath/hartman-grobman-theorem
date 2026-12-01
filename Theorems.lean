@@ -5,3 +5,4 @@ import Theorems.HartmanGrobman.Equiv
 import Theorems.HartmanGrobman.Lemmas.Cutoff
 import Theorems.HartmanGrobman.Lemmas.Discrete
 import Theorems.HartmanGrobman.Lemmas.Flow
+import Theorems.HartmanGrobman.Lemmas.Splitting
